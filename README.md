@@ -20,7 +20,6 @@ It's also a **template**: press *Use this template* to publish your own. The gui
 |---|---|
 | `recipes/NAME/Canfile` | One can each: what it's built from and what it may do. `jq` is the example. |
 | `.github/workflows/publish.yml` | On every push to `main`: build each can for Linux (amd64, arm64) and macOS (Apple silicon), push it to `ghcr.io/OWNER/NAME`, sign it, make the catalog, sign it, check it, publish it on Pages. |
-| `.github/get-cant.sh` | Installs `cant` from a cantainer commit, until the `cant` this needs (0.0.51) is released. |
 
 ## Make it yours
 

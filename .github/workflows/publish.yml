@@ -25,9 +25,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Until cant 0.0.51 is released (the first with `cant catalog`), cant is built from this
-  # cantainer commit. Afterwards the "Get cant" steps become: uses: cantainer/setup-cant@v0
-  CANTAINER_REF: 29379eb3fbc4
   # What people see as the publisher's name.
   CATALOG_NAME: Example cans
 
@@ -44,8 +41,8 @@ jobs:
         with:
           # `cant build` dates a can by its Canfile's last commit.
           fetch-depth: 0
-      - name: Get cant
-        run: .github/get-cant.sh
+      - name: Get cant (the release, its signature checked)
+        uses: cantainer/setup-cant@v0
       - name: Build
         env:
           ARCH: ${{ matrix.arch }}
@@ -74,8 +71,8 @@ jobs:
       id-token: write # sign them, and the catalog, keyless
     steps:
       - uses: actions/checkout@v4
-      - name: Get cant
-        run: .github/get-cant.sh
+      - name: Get cant (the release, its signature checked)
+        uses: cantainer/setup-cant@v0
       - uses: actions/download-artifact@v4
         with:
           pattern: cans-*
