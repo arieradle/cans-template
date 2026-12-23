@@ -1,0 +1,159 @@
+name: publish
+
+# Builds every recipe (recipes/NAME/Canfile) for linux/amd64 and linux/arm64, and for
+# darwin/arm64 when the Canfile has [build.darwin]; merges each into one can; pushes it to
+# ghcr.io/OWNER/NAME:VERSION and :latest; signs it; then makes the catalog of them all
+# (`cant catalog build`), signs that, checks it as a user's `cant` would, and publishes it on
+# GitHub Pages as index.json and index.json.sigstore.json.
+#
+# The signing is done here, in this repository's own workflow file, on purpose. A keyless
+# signature names the workflow file that ran the job (Fulcio's job_workflow_ref): signed in a
+# shared reusable workflow, every publisher's cans and catalogs would name that shared workflow,
+# and users couldn't tell publishers apart. Here they name
+# https://github.com/OWNER/REPO/.github/workflows/publish.yml@refs/heads/main.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  # Until cant 0.0.51 is released (the first with `cant catalog`), cant is built from this
+  # cantainer commit. Afterwards the "Get cant" steps become: uses: cantainer/setup-cant@v0
+  CANTAINER_REF: 0277aa4
+  # What people see as the publisher's name.
+  CATALOG_NAME: Example cans
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # `cant build` dates a can by its Canfile's last commit.
+          fetch-depth: 0
+      - name: Get cant
+        run: .github/get-cant.sh
+      - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir out
+          for canfile in recipes/*/Canfile; do
+            name=$(basename "$(dirname "$canfile")")
+            cant build "$canfile" -o "out/$name-$ARCH.can"
+            # macOS cans build on Linux, from upstream's own darwin files.
+            if [ "$ARCH" = amd64 ] && grep -q '^\[build\.darwin\]' "$canfile"; then
+              cant build --platform darwin/arm64 "$canfile" -o "out/$name-darwin.can"
+            fi
+          done
+          tar -cf "cans-$ARCH.tar" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cans-${{ matrix.arch }}
+          path: cans-${{ matrix.arch }}.tar
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # push the cans to ghcr.io
+      id-token: write # sign them, and the catalog, keyless
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get cant
+        run: .github/get-cant.sh
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cans-*
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Merge, push and sign each can
+        env:
+          CANT_REGISTRY_USER: ${{ github.actor }}
+          CANT_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          for t in cans-*.tar; do tar -xf "$t"; done
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          printf '%s' "$CANT_REGISTRY_TOKEN" | cosign login ghcr.io -u "$CANT_REGISTRY_USER" --password-stdin
+          for canfile in recipes/*/Canfile; do
+            name=$(basename "$(dirname "$canfile")")
+            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$canfile" | head -n 1)
+            cant merge out/"$name"-*.can -o "$name.can"
+            cant push "$name.can" "ghcr.io/$owner/$name:$version" --tag latest | tee pushed.txt
+            digest=$(sed -n 's/^pushed .* (\(sha256:[0-9a-f]\{64\}\)).*/\1/p' pushed.txt)
+            test -n "$digest"
+            signed="ghcr.io/$owner/$name@$digest"
+            # A re-run, or an unchanged can pushed again, is signed already.
+            cosign verify "$signed" --certificate-identity "$IDENTITY" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1 \
+              || cosign sign --yes "$signed"
+          done
+      - name: Make the catalog, sign it and check it
+        env:
+          CANT_REGISTRY_USER: ${{ github.actor }}
+          CANT_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+          TYPE: https://cantainer.github.io/cantainer/spec/catalog/v1
+        run: |
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          repo=${GITHUB_REPOSITORY#*/}
+          # This job trusts its own cans as a user would: by who signed them.
+          mkdir -p ~/.config/cantainer
+          printf '[[trust]]\nmatch    = "ghcr.io/%s/*"\nidentity = "%s"\nissuer   = "https://token.actions.githubusercontent.com"\n' \
+            "$owner" "$IDENTITY" > ~/.config/cantainer/policy.toml
+          mkdir site
+          cant catalog build --name "$CATALOG_NAME" --namespace "ghcr.io/$owner" \
+            --url "https://$owner.github.io/$repo/" -o site/index.json recipes/*/Canfile
+          jq '{catalog_version, generated}' site/index.json > "$RUNNER_TEMP/predicate.json"
+          cosign attest-blob --yes --type "$TYPE" --predicate "$RUNNER_TEMP/predicate.json" \
+            --bundle site/index.json.sigstore.json site/index.json
+          cosign verify-blob-attestation --bundle site/index.json.sigstore.json --type "$TYPE" \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com site/index.json
+          # As `cant source add` would read it, and each can against what it says.
+          cant catalog check site/index.json --identity "$IDENTITY" --pull
+          cat > site/index.html <<HTML
+          <!doctype html><meta charset="utf-8"><title>$CATALOG_NAME</title>
+          <h1>$CATALOG_NAME</h1>
+          <p>A catalog of cans for <a href="https://cantainer.github.io/cantainer/">Cantainer</a>.
+          Add it, then find its cans with <code>cant search --source $owner</code>:</p>
+          <pre>cant source add $owner https://$owner.github.io/$repo/index.json \\
+            --identity $IDENTITY</pre>
+          <p>Its cans run once you trust their signer in <code>~/.config/cantainer/policy.toml</code>:</p>
+          <pre>[[trust]]
+          match    = "ghcr.io/$owner/*"
+          identity = "$IDENTITY"
+          issuer   = "https://token.actions.githubusercontent.com"</pre>
+          <p><a href="index.json">index.json</a> · <a href="https://github.com/$GITHUB_REPOSITORY">source</a></p>
+          HTML
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  pages:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
