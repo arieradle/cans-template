@@ -27,7 +27,7 @@ concurrency:
 env:
   # Until cant 0.0.51 is released (the first with `cant catalog`), cant is built from this
   # cantainer commit. Afterwards the "Get cant" steps become: uses: cantainer/setup-cant@v0
-  CANTAINER_REF: 0277aa4
+  CANTAINER_REF: 29379eb3fbc4
   # What people see as the publisher's name.
   CATALOG_NAME: Example cans
 
